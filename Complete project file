@@ -1,0 +1,192 @@
+import warnings
+warnings.filterwarnings('ignore', category=UserWarning, module='google.protobuf')  # Suppress protobuf warnings
+import pandas as pd
+import numpy as np
+from sklearn.ensemble import IsolationForest
+from sklearn.preprocessing import StandardScaler, OneHotEncoder
+from sklearn.compose import ColumnTransformer
+from sklearn.metrics import confusion_matrix, classification_report
+import tensorflow as tf
+from tensorflow.keras import layers
+import matplotlib.pyplot as plt
+import seaborn as sns
+import pyshark
+import os
+from reportlab.lib.pagesizes import letter
+from reportlab.pdfgen import canvas
+
+# Step 1: Extract features from PCAP using pyshark
+def extract_features_pyshark(pcap_file):
+    try:
+        cap = pyshark.FileCapture(pcap_file, display_filter='ip')  # Filter for IP packets
+        features = []
+        for packet in cap:
+            try:
+                features.append({
+                    'packet_size': int(packet.length),
+                    'source_ip': packet.ip.src if hasattr(packet, 'ip') else '0.0.0.0',
+                    'dest_ip': packet.ip.dst if hasattr(packet, 'ip') else '0.0.0.0',
+                    'protocol': packet.highest_layer,
+                    'inter_arrival_time': float(packet.frame_info.time_delta)
+                })
+            except AttributeError:
+                continue
+        cap.close()
+        return pd.DataFrame(features)
+    except FileNotFoundError:
+        print(f"Error: PCAP file '{pcap_file}' not found. Please verify or capture new traffic.")
+        return pd.DataFrame()
+    except Exception as e:
+        print(f"Error processing PCAP with pyshark: {e}")
+        return pd.DataFrame()
+
+# Step 2: Load and preprocess data
+def load_and_preprocess_data(csv_path=None, pcap_file=None):
+    if csv_path and os.path.exists(csv_path):
+        try:
+            data = pd.read_csv(csv_path)
+            print(f"Loaded data from CSV: {csv_path}")
+            # Rename tshark columns to match expected names
+            column_mapping = {
+                'frame.len': 'packet_size',
+                'ip.src': 'source_ip',
+                'ip.dst': 'dest_ip',
+                'ip.proto': 'protocol',
+                'frame.time_delta': 'inter_arrival_time'
+            }
+            data = data.rename(columns=lambda x: column_mapping.get(x, x))  # Apply mapping, keep unmatched columns
+            # Validate required columns
+            required_columns = ['packet_size', 'source_ip', 'dest_ip', 'protocol', 'inter_arrival_time']
+            available_columns = [col for col in required_columns if col in data.columns]
+            missing_cols = [col for col in required_columns if col not in data.columns]
+            if missing_cols:
+                print(f"Warning: Missing columns in CSV: {missing_cols}. Using available columns: {available_columns}")
+                data = data[available_columns].copy()  # Use only available columns
+            if data.empty or len(available_columns) < 2:  # Require at least packet_size and one other
+                print("Error: Insufficient data in CSV. Regenerate with: tshark -r capture.pcap -Y \"ip\" -T fields -e frame.len -e ip.src -e ip.dst -e ip.proto -e frame.time_delta -E header=y -E separator=, > traffic.csv")
+                return None, None, None
+        except Exception as e:
+            print(f"Error loading CSV '{csv_path}': {e}")
+            return None, None, None
+    elif pcap_file:
+        data = extract_features_pyshark(pcap_file)
+        if data.empty:
+            print("No data extracted from PCAP. Check file or capture new traffic.")
+            return None, None, None
+    else:
+        print("Either csv_path or pcap_file must be provided.")
+        return None, None, None
+
+    data.fillna({'packet_size': 0, 'inter_arrival_time': 0, 'source_ip': '0.0.0.0', 'dest_ip': '0.0.0.0', 'protocol': 'UNKNOWN'}, inplace=True)
+    numeric_features = ['packet_size', 'inter_arrival_time']
+    categorical_features = ['source_ip', 'dest_ip', 'protocol']
+    # Use only available columns
+    numeric_features = [col for col in numeric_features if col in data.columns]
+    categorical_features = [col for col in categorical_features if col in data.columns]
+    if not numeric_features or not categorical_features:
+        print("Error: No valid numeric or categorical features available.")
+        return None, None, None
+    preprocessor = ColumnTransformer(
+        transformers=[
+            ('num', StandardScaler(), numeric_features),
+            ('cat', OneHotEncoder(handle_unknown='ignore', sparse_output=False), categorical_features)
+        ])
+    data_processed = preprocessor.fit_transform(data)
+    return data, data_processed, preprocessor
+
+# Step 3: Isolation Forest
+def isolation_forest_model(data_processed, data):
+    model = IsolationForest(contamination=0.01, random_state=42)
+    model.fit(data_processed)
+    data['anomaly_if'] = model.predict(data_processed)  # -1 for anomalies, 1 for normal
+    return model, data
+
+# Step 4: Autoencoder
+def autoencoder_model(data_processed, data):
+    input_dim = data_processed.shape[1]
+    encoding_dim = 4
+    input_layer = layers.Input(shape=(input_dim,))
+    encoded = layers.Dense(encoding_dim, activation='relu')(input_layer)
+    decoded = layers.Dense(input_dim, activation='sigmoid')(encoded)
+    autoencoder = tf.keras.Model(input_layer, decoded)
+    autoencoder.compile(optimizer='adam', loss='mean_squared_error')
+    autoencoder.fit(data_processed, data_processed, epochs=50, batch_size=256, shuffle=True, verbose=0)
+    reconstructions = autoencoder.predict(data_processed)
+    mse = np.mean(np.power(data_processed - reconstructions, 2), axis=1)
+    threshold = np.percentile(mse, 95)
+    data['anomaly_ae'] = (mse > threshold).astype(int)  # 1 for anomalies, 0 for normal
+    return autoencoder, data
+
+# Step 5: Visualize results
+def visualize_results(data, output_dir='C:\\Projects\\IDS\\output'):
+    plt.figure(figsize=(10, 6))
+    sns.histplot(data['packet_size'], bins=50, kde=True, color='#1f77b4')
+    plt.title('Packet Size Distribution')
+    plt.savefig(f'{output_dir}\\packet_size_distribution.png')
+    plt.close()
+
+    plt.figure(figsize=(10, 6))
+    sns.scatterplot(x=data.index, y=data['packet_size'], hue=data['anomaly_if'], palette=['#1f77b4', '#ff7f0e'])
+    plt.title('Anomalies in Packet Size (Isolation Forest)')
+    plt.savefig(f'{output_dir}\\anomalies_packet_size.png')
+    plt.close()
+
+    pivot = data.pivot_table(index='protocol', columns='anomaly_if', values='packet_size', aggfunc='mean')
+    plt.figure(figsize=(8, 6))
+    sns.heatmap(pivot, annot=True, cmap='coolwarm')
+    plt.title('Traffic Pattern Heatmap')
+    plt.savefig(f'{output_dir}\\traffic_pattern_heatmap.png')
+    plt.close()
+
+# Step 6: Evaluate model
+def evaluate_model(data, true_labels):
+    cm = confusion_matrix(true_labels, data['anomaly_if'])
+    report = classification_report(true_labels, data['anomaly_if'])
+    return cm, report
+
+# Step 7: Generate report
+def generate_report(cm, report, output_dir='C:\\Projects\\IDS\\output'):
+    c = canvas.Canvas(f'{output_dir}\\IDS_Report.pdf', pagesize=letter)
+    c.drawString(100, 750, "Intrusion Detection System Report")
+    c.drawString(100, 730, "False Positive Rate and Detection Accuracy")
+    c.drawString(100, 710, f"Confusion Matrix:\n{cm}")
+    c.drawString(100, 690, f"Classification Report:\n{report}")
+    c.drawImage(f'{output_dir}\\traffic_pattern_heatmap.png', 100, 500, width=400, height=200)
+    c.save()
+
+# Main execution
+if __name__ == "__main__":
+    # Try loading tshark-generated CSV first
+    csv_path = 'C:\\Projects\\IDS\\data\\traffic.csv'
+    pcap_file = 'C:\\Projects\\IDS\\data\\capture.pcap'
+    data, data_processed, preprocessor = load_and_preprocess_data(csv_path=csv_path, pcap_file=pcap_file)
+    
+    if data is not None:
+        # Train models
+        model_if, data = isolation_forest_model(data_processed, data)
+        model_ae, data = autoencoder_model(data_processed, data)
+        
+        # Visualize
+        visualize_results(data)
+        
+        # Evaluate with CICIDS2017 (update path to your dataset)
+        try:
+            cic_data = pd.read_csv('C:\\Projects\\IDS\\data\\CICIDS2017\\Monday-WorkingHours.pcap_ISCX.csv')
+            cic_data = cic_data[['Flow Bytes/s', 'Flow IAT Mean', 'Protocol', 'Label']]
+            cic_data.columns = ['packet_size', 'inter_arrival_time', 'protocol', 'label']
+            cic_data.fillna({'packet_size': 0, 'inter_arrival_time': 0, 'protocol': 'UNKNOWN', 'label': 'BENIGN'}, inplace=True)
+            cic_processed = preprocessor.transform(cic_data)
+            cic_data['anomaly_if'] = model_if.predict(cic_processed)
+            true_labels = cic_data['label'].apply(lambda x: -1 if x != 'BENIGN' else 1)
+            cm, report = evaluate_model(cic_data, true_labels)
+            print("Confusion Matrix:\n", cm)
+            print("Classification Report:\n", report)
+            
+            # Generate report
+            generate_report(cm, report)
+        except FileNotFoundError:
+            print("CICIDS2017 dataset not found. Please download from https://www.unb.ca/cic/datasets/ids-2017.html")
+        except KeyError as e:
+            print(f"Dataset missing expected columns: {e}. Ensure CICIDS2017 CSV has 'Flow Bytes/s', 'Flow IAT Mean', 'Protocol', 'Label'.")
+    else:
+        print("Failed to load data. Check CSV/PCAP and regenerate with: tshark -r capture.pcap -Y \"ip\" -T fields -e frame.len -e ip.src -e ip.dst -e ip.proto -e frame.time_delta -E header=y -E separator=, > traffic.csv")
