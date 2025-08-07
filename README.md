@@ -1,0 +1,2 @@
+# Intrusion-Detection-System-IDS-with-Wireshark-and-Unsupervised-Learning
+To Build an IDS that uses Wireshark to capture and Preprocess network traffic, followed by an unsupervised learning model to detect anomalies indicative of intrusions (e.g., DDoS, port scanning). Extract features like packet size, protocol type, and inter-arrival times from PCAP files, then apply clustering or autoencoders to identify outliers.
